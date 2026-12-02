@@ -11,3 +11,7 @@
 .vote-count{display:inline-flex;align-items:center;justify-content:center;min-width:32px;padding:4px 7px;border-radius:12px;background:#fff0a8;color:var(--blue);font-variant-numeric:tabular-nums;font-weight:800}
 #sound[aria-pressed=true]{background:#fff3b1;border-radius:8px}
 @media(max-width:700px){.actor{width:clamp(78px,18vw,112px);height:clamp(78px,18vw,112px)}}
+
+/* v1.3: characters travel through the actual screen edges, not inset stage edges. */
+#stage{margin-left:0;margin-right:0;overflow:hidden}
+.actor:disabled{opacity:1;cursor:default}
