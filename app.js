@@ -89,9 +89,21 @@ const people=['Lisa','Sam','Noor','Alex','Robin','Jules','Kim','Bo','Mila','Dani
 const hobbies=[['Ik word blij van nieuwe ideeën en een goede kop koffie.','I love new ideas and a good cup of coffee.'],['Ik ontdek graag nieuwe routes op de fiets.','I love discovering new cycling routes.'],['Ik help collega’s graag met creatieve oplossingen.','I love helping colleagues find creative solutions.'],['In mijn vrije tijd teken ik graag.','I enjoy drawing in my spare time.'],['Ik houd van natuur, wandelen en verrassingen.','I love nature, walking and surprises.'],['Ik vind het leuk om mensen met elkaar te verbinden.','I enjoy connecting people.']];
 const seeds=people.map((name,i)=>({id:'demo-'+i,name,characterName:['Giraffie','Fladder','Bleep','Krabbel','Kroontje','Snuf','Vosje','Wolk'][i%8],department:i%3,intro:hobbies[i%6][0],introEn:hobbies[i%6][1],fact:'',project:'',photo:'',image:svg(art[i%8]),motion:motions[i%4][0],created:0,startRoom:i%3,offset:Math.floor(i/3)*8,owner:'demo',mock:true}));
 function all(){return [...state.characters,...seeds.filter(s=>!state.hidden?.includes(s.id))]}
-function roomOf(c,t=Date.now()){if(c.id===forceId&&t<forceUntil)return room;const base=c.created||0, interval=60000+(hash(c.id)%30000);return ((c.startRoom||0)+Math.floor(Math.max(0,t-base+(c.offset||0)*1000)/interval))%3}
+// A shared wall-clock route keeps departures before arrivals, even across devices.
+const EXIT_WINDOW=5000, ENTRY_MS=3600;
+function route(c,t=Date.now()){
+  const interval=60000+(hash(c.id)%30000);
+  const elapsed=Math.max(0,t-(c.journeyStart??c.created??0)+(c.offset||0)*1000);
+  const lap=Math.floor(elapsed/interval),phase=elapsed%interval;
+  return {room:((c.startRoom||0)+lap)%3,phase,remaining:interval-phase};
+}
+function roomOf(c,t=Date.now()){return route(c,t).room}
 function hash(s){let h=0;for(let i=0;i<s.length;i++)h=(Math.imul(31,h)+s.charCodeAt(i))|0;return h>>>0}
-function visible(){const t=Date.now();return all().filter(c=>roomOf(c,t)===room).sort((a,b)=>{const recent=x=>x.created&&t-x.created<90000?1:0;return Number(b.id===forceId&&t<forceUntil)-Number(a.id===forceId&&t<forceUntil)||recent(b)-recent(a)||(recent(a)?b.created-a.created:(hash(a.id+Math.floor(t/70000))-hash(b.id+Math.floor(t/70000))))}).slice(0,8)}
+function visible(){
+  const t=Date.now(),recent=x=>x.created&&t-x.created<90000?1:0,priority=x=>Number(x.id===forceId&&t<forceUntil);
+  return all().filter(c=>{const r=route(c,t);return r.room===room&&r.remaining>EXIT_WINDOW})
+    .sort((a,b)=>priority(b)-priority(a)||recent(b)-recent(a)||(recent(a)?b.created-a.created:hash(a.id+Math.floor(t/70000))-hash(b.id+Math.floor(t/70000)))).slice(0,8);
+}
 // Keep movement state even when a character is not rendered in the selected room.
 const journeys=new Map();
 const reduceMotion=matchMedia('(prefers-reduced-motion: reduce)');
@@ -126,13 +138,39 @@ function park(id,a,now=Date.now()){
   a.node.remove();
   actors.delete(id);
 }
-function paintActor(a){
-  const stage=$('#stage'),w=stage.clientWidth,h=stage.clientHeight,p=a.path;
-  a.node.style.transform='translate('+Math.max(0,p.x*(w-a.node.offsetWidth))+'px,'+Math.max(0,p.y*(h-a.node.offsetHeight-15))+'px)';
+// Movement is continuous; screen edges are the portals between rooms.
+function ease(t){return t*t*(3-2*t)}
+function paintActor(a,now=Date.now()){
+  const stage=$('#stage'),w=stage.clientWidth,h=stage.clientHeight,p=a.path,aw=a.node.offsetWidth,ah=a.node.offsetHeight;
+  const margin=Math.min(w*.09,58),normal=margin+p.x*Math.max(0,w-aw-2*margin);
+  let x=normal;
+  if(a.crossing&&!reduceMotion.matches){
+    const c=a.crossing,t=Math.max(0,Math.min(1,(now-c.start)/c.duration)),k=ease(t);
+    if(c.kind==='in')x=(-aw-32)*(1-k)+normal*k;
+    else x=c.from*(1-k)+(w+32)*k;
+  }
+  a.displayX=x;
+  a.node.style.transform='translate('+x+'px,'+Math.max(0,p.y*(h-ah-15))+'px)';
 }
-function syncActors(){
-  const items=visible(),ids=new Set(items.map(c=>c.id)),now=Date.now();
-  for(const [id,a] of actors){if(!ids.has(id))park(id,a,now)}
+function beginExit(a,now,quick=false){
+  if(a.crossing?.kind==='out')return;
+  a.visit=null;
+  const r=route(a.c,now),scheduled=r.room===room&&r.remaining<=EXIT_WINDOW;
+  const duration=scheduled?Math.max(300,Math.min(4500,r.remaining-100)):quick?1250:3200;
+  a.crossing={kind:'out',start:now,duration,from:a.displayX??0};
+  a.node.disabled=true;
+}
+let firstWorld=true;
+function syncActors(instant=false){
+  const items=visible(),ids=new Set(items.map(c=>c.id)),now=Date.now(),reduced=reduceMotion.matches;
+  const quick=items.some(c=>c.id===forceId&&now<forceUntil&&!actors.has(c.id));
+  const immediate=instant||firstWorld||reduced;firstWorld=false;
+  for(const [id,a] of actors){
+    if(!ids.has(id)){
+      if(immediate)park(id,a,now);
+      else beginExit(a,now,quick);
+    }
+  }
   items.forEach((c,i)=>{
     if(actors.has(c.id)){
       const a=actors.get(c.id);
@@ -141,36 +179,48 @@ function syncActors(){
       a.node.querySelector('.name').textContent=c.characterName||c.name;
       a.node.setAttribute('aria-label',c.name);a.c=c;return;
     }
+    // A departing actor occupies its slot until fully outside the screen.
+    if(actors.size>=8)return;
     const node=el('button','actor');node.setAttribute('aria-label',c.name);
     const img=el('img',c.motion);img.alt='';showDrawing(img,c.image);
     const label=el('span','name',c.characterName||c.name);node.append(img,label);
     node.onclick=()=>openProfile(actors.get(c.id).c);
-    const path=getJourney(c,i,now),a={c,node,img,path,visit:null};
-    $('#stage').append(node);actors.set(c.id,a);paintActor(a);
+    const path=getJourney(c,i,now),a={c,node,img,path,visit:null,crossing:null};
+    const phase=route(c,now).phase;
+    // Normal room navigation shows ongoing positions, not a fresh entrance parade.
+    // If a character is already entering, resume that particular entrance.
+    if(!reduced&&(!immediate||phase<ENTRY_MS)){
+      a.crossing={kind:'in',start:immediate?now-phase:now,duration:ENTRY_MS};
+    }
+    $('#stage').append(node);actors.set(c.id,a);paintActor(a,now);
   });
   const known=new Set(all().map(c=>c.id));
-  for(const id of journeys.keys())if(!known.has(id))journeys.delete(id);
-  $('#count').textContent=items.length+' '+tr('characters op pad','characters on the move');
+  for(const id of journeys.keys())if(!known.has(id)&&!actors.has(id))journeys.delete(id);
+  $('#count').textContent=actors.size+' '+tr('characters op pad','characters on the move');
 }
 let last=performance.now(),lastDance=0;
 function frame(now){
   const dt=Math.max(0,(now-last)/1000);last=now;
   const wall=Date.now(),reduced=reduceMotion.matches;
-  for(const a of actors.values()){
+  for(const [id,a] of actors){
     const p=a.path;
     if(!reduced){
-      if(a.visit&&actors.has(a.visit)&&dt<1){
+      if(!a.crossing&&a.visit&&actors.has(a.visit)&&!actors.get(a.visit).crossing&&dt<1){
         const b=actors.get(a.visit),q=b.path,k=Math.min(1,dt*.8);
         p.x+=(q.x-p.x)*k;p.y+=(q.y-p.y)*k;
         if(Math.hypot(q.x-p.x,q.y-p.y)<.13){reaction(a.c.id,'👋');reaction(b.c.id,'👋');a.visit=null}
       }else advance(p,dt);
     }
-    p.stamp=wall;paintActor(a);
+    p.stamp=wall;paintActor(a,wall);
+    if(a.crossing&&(reduced||wall-a.crossing.start>=a.crossing.duration)){
+      if(a.crossing.kind==='out'){park(id,a,wall);continue}
+      a.crossing=null;
+    }
   }
   if(now-lastDance>24000&&actors.size>1&&!reduced){
-    lastDance=now;const arr=[...actors.values()],a=arr[Math.floor(Math.random()*arr.length)],b=arr[(arr.indexOf(a)+1)%arr.length];
-    a.visit=b.c.id;reaction(a.c.id,'♪');
-    a.img.animate([{rotate:'0deg'},{rotate:'-14deg'},{rotate:'14deg'},{rotate:'0deg'}],{duration:900,iterations:2});
+    lastDance=now;const arr=[...actors.values()].filter(a=>!a.crossing);
+    if(arr.length>1){const a=arr[Math.floor(Math.random()*arr.length)],b=arr[(arr.indexOf(a)+1)%arr.length];a.visit=b.c.id;reaction(a.c.id,'♪');
+      a.img.animate([{rotate:'0deg'},{rotate:'-14deg'},{rotate:'14deg'},{rotate:'0deg'}],{duration:900,iterations:2});}
   }
   requestAnimationFrame(frame);
 }
@@ -242,7 +292,7 @@ function setRoom(n){
   }
   for(const [id,a] of actors)park(id,a);room=next;
   const url=new URL(location.href);url.searchParams.set('room',room);history.replaceState(null,'',url);
-  renderPlaces();paper();const bg=state.backgrounds[room];custom.style.backgroundImage=bg?'url("'+bg+'")':'none';syncActors();
+  renderPlaces();paper();const bg=state.backgrounds[room];custom.style.backgroundImage=bg?'url("'+bg+'")':'none';syncActors(true);
   if(overlay){
     const options={duration,easing:'cubic-bezier(.25,.7,.25,1)',fill:'both'},incoming=[paperCanvas,custom,stage];
     const distance=world.clientWidth*direction;
@@ -277,7 +327,7 @@ const pl=el('div','field full',tr('Foto (optioneel)','Photo (optional)')),area=e
 const camera=button(tr('📷 Maak foto','📷 Take photo'),async()=>{if(stream)return;try{stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'},audio:false});const v=el('video');v.autoplay=true;v.playsInline=true;v.muted=true;v.srcObject=stream;const capture=button(tr('Maak foto!','Capture!'),()=>{if(!v.videoWidth)return;const cv=el('canvas');cv.width=320;cv.height=320*v.videoHeight/v.videoWidth;cv.getContext('2d').drawImage(v,0,0,cv.width,cv.height);d.photo=cv.toDataURL('image/jpeg',.85);preview.src=d.photo;preview.hidden=false;stream.getTracks().forEach(t=>t.stop());stream=null;v.remove();capture.remove()});area.append(v,capture)}catch{toast(tr('Camera niet beschikbaar. Upload een foto.','Camera unavailable. Upload a photo.'))}});
 area.append(preview,camera,upload,button(tr('Verwijder foto','Remove photo'),()=>{d.photo='';preview.hidden=true;upload.value=''}));pl.append(area);f.append(pl);
 const notice=el('div','notice',tr('Openbare prototype-demo. Gebruik fictieve gegevens en alleen foto’s die je mag delen.','Public prototype demo. Use fictional information and only photos you may share.'));notice.classList.add('full');f.append(notice);const ck=el('label','check field full'),checkbox=el('input');checkbox.type='checkbox';checkbox.required=true;ck.append(checkbox,el('span','',tr('Ik begrijp dat mijn character en informatie zichtbaar worden voor andere bezoekers.','I understand my character and information will be visible to other visitors.')));f.append(ck);n.append(f);const next=button(tr('Op pad! →','Let’s go! →'),()=>{if(!f.reportValidity())return;if(!d.name.trim()||!d.intro.trim()){toast(tr('Vul naam en introductie in.','Enter your name and introduction.'));return}launchStep()},true);actions(n,button(tr('← Terug','← Back'),()=>{if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}motionStep()}),next);f.onsubmit=e=>{e.preventDefault();next.click()}}
-async function launchStep(){const d=draft;if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}const old=d.existing,c={id:old?.id||uid(),owner:owner||localOwner,name:d.name.trim(),characterName:d.characterName.trim(),department:d.department,intro:d.intro.trim(),fact:d.fact.trim(),project:d.project.trim(),photo:d.photo,image:d.image,motion:d.motion,created:old?.created||Date.now(),startRoom:room,offset:0,mock:false};const before=state.characters;state.characters=[c,...before.filter(x=>x.id!==c.id)];if(!save()){state.characters=before;return}await publish(c);forceId=c.id;forceUntil=Date.now()+90000;const n=shell(tr('Jouw character is onderweg!','Your character is on the road!'),4);n.classList.add('launch');const im=el('img');showDrawing(im,c.image);im.alt='';n.append(im,el('p','',tr('Vanaf nu maakt jouw krabbel deel uit van de wereld.','Your doodle is now part of the world.')));actions(n,button(tr('Bekijk de wereld!','See the world!'),()=>{closeModal();setRoom(room);reaction(c.id,'✨')},true));beep();syncActors()}
+async function launchStep(){const d=draft;if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}const old=d.existing,c={id:old?.id||uid(),owner:owner||localOwner,name:d.name.trim(),characterName:d.characterName.trim(),department:d.department,intro:d.intro.trim(),fact:d.fact.trim(),project:d.project.trim(),photo:d.photo,image:d.image,motion:d.motion,created:old?.created||Date.now(),journeyStart:Date.now(),startRoom:room,offset:0,mock:false};const before=state.characters;state.characters=[c,...before.filter(x=>x.id!==c.id)];if(!save()){state.characters=before;return}await publish(c);forceId=c.id;forceUntil=Date.now()+90000;const n=shell(tr('Jouw character is onderweg!','Your character is on the road!'),4);n.classList.add('launch');const im=el('img');showDrawing(im,c.image);im.alt='';n.append(im,el('p','',tr('Vanaf nu maakt jouw krabbel deel uit van de wereld.','Your doodle is now part of the world.')));actions(n,button(tr('Bekijk de wereld!','See the world!'),()=>{closeModal();setRoom(room);reaction(c.id,'✨')},true));beep();syncActors()}
 const reactionTypes=[['👋','Zeg hallo','Say hello'],['❤️','Compliment','Compliment'],['🙌','High five','High five']];
 const localCount=(id,emoji)=>Number(state.reactionCounts?.[id]?.[emoji]||0);
 let profileCounterRefresh=null;
@@ -336,4 +386,4 @@ async function sendReaction(id,emoji){
 }
 $('#language').onclick=()=>{lang=lang==='nl'?'en':'nl';localStorage.setItem('anwb-lang',lang);applyLanguage()};$('#sound').onclick=toggleSound;$('#sound').setAttribute('aria-pressed','false');$('#draw').onclick=()=>startDraw();$('#background').onclick=()=>startDraw(true);$('#mine').onclick=mine;$('#prev').onclick=()=>setRoom(room-1);$('#next').onclick=()=>setRoom(room+1);
 addEventListener('storage',e=>{if(e.key===key&&!remote){try{state={...state,...JSON.parse(e.newValue)};syncActors();if(selected)profileCounterRefresh?.(selected.id)}catch{}}});
-new ResizeObserver(paper).observe($('#world'));applyLanguage();setRoom(room);setInterval(syncActors,2000);requestAnimationFrame(frame);initRemote();
+new ResizeObserver(paper).observe($('#world'));applyLanguage();setRoom(room);setInterval(syncActors,250);requestAnimationFrame(frame);initRemote();
